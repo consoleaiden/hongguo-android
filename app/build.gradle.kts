@@ -7,21 +7,69 @@ plugins {
 android {
     namespace = "com.hongguo.android"
     compileSdk = 36
+
+    /**
+     * 更新检查指向的仓库。优先级：`-PupdateRepository=` > 环境变量 `UPDATE_REPOSITORY` > 本项目仓库。
+     *
+     * CI 里用 `-PupdateRepository=${{ github.repository }}` 传入，fork 后无需改代码即可指向自己的发布页。
+     */
+    val updateRepository = providers.gradleProperty("updateRepository")
+        .orElse(providers.environmentVariable("UPDATE_REPOSITORY"))
+        .getOrElse("consoleaiden/hongguo-android")
+
     defaultConfig {
         applicationId = "com.hongguo.android"
         minSdk = 26
         targetSdk = 36
         versionCode = providers.gradleProperty("appVersionCode").orElse("67").get().toInt()
         versionName = providers.gradleProperty("appVersionName").orElse("0.9.4-beta.3").get()
-        buildConfigField("String", "UPDATE_REPOSITORY", "\"OOIUa/hongguo-android\"")
-        buildConfigField("String", "UPDATE_MANIFEST_URL", "\"https://github.com/OOIUa/hongguo-android/releases/latest/download/update.json\"")
+        buildConfigField("String", "UPDATE_REPOSITORY", "\"$updateRepository\"")
+        buildConfigField(
+            "String",
+            "UPDATE_MANIFEST_URL",
+            "\"https://github.com/$updateRepository/releases/latest/download/update.json\"",
+        )
         testInstrumentationRunner = "com.hongguo.android.HongguoTestRunner"
     }
+
+    /**
+     * 按 CPU 架构拆包：真机 arm64/armv7 + 模拟器 x86_64，另出一份 universal 兜底。
+     * 默认关闭，CI 用 `-PabiSplits=true` 打开，本机调试仍是单包以便直接安装。
+     */
+    val abiSplits = providers.gradleProperty("abiSplits").orNull == "true"
+    splits {
+        abi {
+            isEnable = abiSplits
+            reset()
+            include("armeabi-v7a", "arm64-v8a", "x86_64")
+            isUniversalApk = abiSplits
+        }
+    }
+
+    signingConfigs {
+        // CI 通过 Secrets 注入正式证书；缺失时回退 debug 证书，保证产物始终可直接安装。
+        val ciStore = providers.environmentVariable("ANDROID_KEYSTORE_PATH").orNull
+        if (!ciStore.isNullOrBlank() && file(ciStore).exists()) {
+            create("ci") {
+                storeFile = file(ciStore)
+                storePassword = providers.environmentVariable("ANDROID_KEYSTORE_PASSWORD").orNull
+                keyAlias = providers.environmentVariable("ANDROID_KEY_ALIAS").orNull
+                keyPassword = providers.environmentVariable("ANDROID_KEY_PASSWORD").orNull
+            }
+        }
+    }
+
     buildTypes {
         release {
             // Only the opt-in distribution build uses the historical installation certificate.
             val distribution = providers.gradleProperty("useDistributionSigning").orNull == "true"
-            if (distribution) signingConfig = signingConfigs.getByName("debug")
+            val ciStore = providers.environmentVariable("ANDROID_KEYSTORE_PATH").orNull
+            signingConfig = when {
+                !ciStore.isNullOrBlank() && file(ciStore).exists() -> signingConfigs.getByName("ci")
+                distribution -> signingConfigs.getByName("debug")
+                // 无正式证书时也用 debug 证书签名，否则产物无法安装。
+                else -> signingConfigs.getByName("debug")
+            }
             isDebuggable = false
             isMinifyEnabled = !distribution
             isShrinkResources = !distribution

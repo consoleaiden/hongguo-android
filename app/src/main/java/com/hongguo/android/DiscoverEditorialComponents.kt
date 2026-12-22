@@ -77,7 +77,6 @@ internal val DiscoverGenres = listOf(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun DiscoverScreen(state: HongguoUiState, model: HongguoViewModel, layout: AppThemeStyle) {
-    var showFilters by rememberSaveable { mutableStateOf(false) }
     val genre = state.browseDraft.genre
     val index = DiscoverGenres.indexOfFirst { it.first == genre }.coerceAtLeast(0)
     val direction = if (LocalLayoutDirection.current == LayoutDirection.Rtl) 1f else -1f
@@ -91,12 +90,13 @@ internal fun DiscoverScreen(state: HongguoUiState, model: HongguoViewModel, layo
             label = "discover_genre_$i",
         )
     }
+    // 筛选维度直接铺在页面上（不再走底部弹层），每个维度点选即刷新。
     val header: @Composable (Boolean) -> Unit = { stacked ->
-        DiscoverSharedHeader(state, model, layout, index, emphasis, stacked) { showFilters = true }
+        DiscoverSharedHeader(state, model, layout, index, emphasis, stacked)
     }
     Box(
         Modifier.fillMaxSize().channelSwipe(
-            enabled = state.tab == AppTab.CATEGORY && state.selectedCard == null && !showFilters,
+            enabled = state.tab == AppTab.CATEGORY && state.selectedCard == null,
             onDrag = { drag = it * direction },
             onSwitch = { dx ->
                 val next = index + if (dx * direction > 0f) 1 else -1
@@ -109,14 +109,6 @@ internal fun DiscoverScreen(state: HongguoUiState, model: HongguoViewModel, layo
             AppThemeStyle.IMMERSIVE -> ImmersiveTheater(state, model, header)
             AppThemeStyle.CARDS -> CardsDiscover(state, model, header)
             AppThemeStyle.WARM -> CategoryScreen(state, model, header)
-        }
-    }
-    if (showFilters) {
-        ModalBottomSheet(
-            onDismissRequest = { model.discardBrowseDraft(); showFilters = false },
-            containerColor = CardSurface,
-        ) {
-            FilterSheetContent(state, model) { showFilters = false }
         }
     }
 }
@@ -174,7 +166,6 @@ private fun DiscoverSharedHeader(
     genreIndex: Int,
     emphasis: List<State<Float>>,
     stacked: Boolean,
-    onOpenFilters: () -> Unit,
 ) {
     val palette = LocalHongguoPalette.current
     val (entryPrefix, genreTagPrefix, filterTag) = when (layout) {
@@ -183,10 +174,19 @@ private fun DiscoverSharedHeader(
         AppThemeStyle.CARDS -> Triple("cards_discover_", "cards_genre_", "cards_filters")
     }
     val appliedCount = state.browseApplied.options.values.count { it.isNotBlank() }
-    val quickGroup = state.filterGroups.firstOrNull { it.key == "theme" }
-        ?: state.filterGroups.firstOrNull { it.key == "sort" }
-        ?: state.filterGroups.firstOrNull()
-    val quickSelected = quickGroup?.let { state.browseApplied.options[it.key].orEmpty() }.orEmpty()
+    // App §13.4 的 10 个面板维度按 row.type 展示；旧接口的 theme/sort 命名一并兼容。
+    // 主题固定显示在最上面（截图样式），设定紧随其后，其余维度折叠在按钮后。
+    val dimensions = DiscoverFilterDimensions.mapNotNull { (key, label) ->
+        val group = discoverFilterGroup(state, key) ?: return@mapNotNull null
+        DiscoverDimension(key = group.key, label = label, group = group)
+    }
+    val themeDimension = dimensions.firstOrNull { it.key == "category_dim_theme" || it.key == "theme" }
+    val otherDimensions = dimensions.filter { it !== themeDimension }
+    // 默认只露「设定」；背景/推荐/类型/状态/受众/时间 由按钮展开。
+    val collapsible = otherDimensions.filterNot { it.key in DiscoverAlwaysVisibleDimensions }
+    val alwaysRows = otherDimensions.filter { it.key in DiscoverAlwaysVisibleDimensions }
+    var expanded by rememberSaveable(state.browseDraft.genre) { mutableStateOf(false) }
+    val hiddenApplied = collapsible.count { state.browseApplied.options[it.key].orEmpty().isNotBlank() }
 
     Column(
         modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
@@ -263,12 +263,29 @@ private fun DiscoverSharedHeader(
             )
         }
 
-        // Row 3: Quick theme/sort pills + Filter drawer trigger
-        val filterButton: @Composable () -> Unit = {
+        // Row 3: 筛选维度直接铺开。第一行是「主题」胶囊 + 折叠/展开按钮，
+        // 之后固定显示「设定」，其余维度由按钮展开；每次点选立即按新条件刷新列表。
+        val themeSelected = themeDimension?.let { state.browseApplied.options[it.key].orEmpty() }.orEmpty()
+        val themeChips: @Composable () -> Unit = {
+            if (themeDimension != null) {
+                DiscoverDimensionChips(
+                    dimension = themeDimension,
+                    selected = themeSelected,
+                    tagPrefix = "discover_quick_${themeDimension.key}",
+                    limit = 12,
+                    onPick = { value ->
+                        model.selectFilter(themeDimension.key, value)
+                        model.applyBrowse()
+                    },
+                )
+            }
+        }
+        val expandButton: @Composable () -> Unit = {
+            val total = hiddenApplied
             Surface(
-                onClick = onOpenFilters,
+                onClick = { expanded = !expanded },
                 shape = CircleShape,
-                color = if (appliedCount > 0) Orange else Cream,
+                color = if (total > 0 || expanded) Orange else Cream,
                 modifier = Modifier.heightIn(min = 34.dp).testTag(filterTag),
             ) {
                 Row(
@@ -279,68 +296,162 @@ private fun DiscoverSharedHeader(
                     Icon(
                         AppIcons.Tune,
                         contentDescription = null,
-                        tint = if (appliedCount > 0) OnOrange else Ink,
+                        tint = if (total > 0 || expanded) OnOrange else Ink,
                         modifier = Modifier.size(15.dp),
                     )
                     Text(
-                        text = if (appliedCount > 0) "筛选 · $appliedCount" else "筛选",
-                        color = if (appliedCount > 0) OnOrange else Ink,
+                        text = when {
+                            total > 0 -> "筛选 · $total"
+                            expanded -> "收起"
+                            else -> "筛选"
+                        },
+                        color = if (total > 0 || expanded) OnOrange else Ink,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
                     )
+                    Icon(
+                        if (expanded) AppIcons.ExpandLess else AppIcons.ExpandMore,
+                        contentDescription = if (expanded) "收起筛选维度" else "展开更多筛选维度",
+                        tint = if (total > 0 || expanded) OnOrange else Ink,
+                        modifier = Modifier.size(15.dp),
+                    )
                 }
             }
         }
 
-        val quickChips: @Composable () -> Unit = {
-            if (quickGroup != null) {
-                EditorialTagChip(
-                    label = "全部",
-                    selected = quickSelected.isBlank(),
-                    tag = "discover_quick_${quickGroup.key}_all",
-                ) {
-                    model.selectFilter(quickGroup.key, "")
-                    model.applyBrowse()
-                }
-                quickGroup.options.filter { it.id.isNotBlank() }.take(12).forEach { option ->
-                    val on = quickSelected == option.id
-                    EditorialTagChip(
-                        label = option.label,
-                        selected = on,
-                        tag = "discover_quick_${quickGroup.key}_${option.id}",
-                    ) {
-                        model.selectFilter(quickGroup.key, if (on) "" else option.id)
-                        model.applyBrowse()
-                    }
-                }
-            }
-        }
-
-        if (stacked) {
-            FlowRow(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                filterButton()
-                quickChips()
-            }
-        } else {
+        Column(
+            modifier = Modifier.fillMaxWidth().testTag("discover_filter_dimensions"),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Row(
-                    modifier = Modifier.weight(1f).horizontalScroll(key(state.browseDraft.genre) { rememberScrollState() }),
+                    modifier = Modifier
+                        .weight(1f)
+                        .horizontalScroll(key(state.browseDraft.genre) { rememberScrollState() }),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    quickChips()
+                    themeChips()
                 }
-                filterButton()
+                expandButton()
             }
+            if (alwaysRows.isNotEmpty()) {
+                alwaysRows.forEach { dimension ->
+                    DiscoverDimensionRow(
+                        dimension = dimension,
+                        selected = state.browseApplied.options[dimension.key].orEmpty(),
+                        onPick = { value ->
+                            model.selectFilter(dimension.key, value)
+                            model.applyBrowse()
+                        },
+                    )
+                }
+            }
+            if (expanded) {
+                collapsible.forEach { dimension ->
+                    DiscoverDimensionRow(
+                        dimension = dimension,
+                        selected = state.browseApplied.options[dimension.key].orEmpty(),
+                        onPick = { value ->
+                            model.selectFilter(dimension.key, value)
+                            model.applyBrowse()
+                        },
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** 一个可展示的筛选维度：`key` 是 `select_items` 的键（App §13.4 的 `row.type`）。 */
+private data class DiscoverDimension(val key: String, val label: String, val group: FilterGroup)
+
+/** 旧接口下发的维度名与 App `row.type` 不同，这里做等价映射。 */
+private fun discoverFilterGroup(state: HongguoUiState, key: String): FilterGroup? {
+    val alias = when (key) {
+        "category_dim_theme" -> listOf("theme")
+        "sort" -> listOf("recommend")
+        else -> emptyList()
+    }
+    state.filterGroups.firstOrNull { it.key == key }?.let { return it }
+    for (name in alias) {
+        state.filterGroups.firstOrNull { it.key == name }?.let { return it }
+    }
+    return null
+}
+
+/** 维度展示顺序：主题在最上，其后是设定/背景/推荐/类型/状态/受众/时间。 */
+private val DiscoverFilterDimensions = listOf(
+    "category_dim_theme" to "主题",
+    "category_dim_role" to "设定",
+    "category_dim_epoch" to "背景",
+    "sort" to "推荐",
+    "content_type" to "类型",
+    "update_status" to "状态",
+    "gender" to "受众",
+    "online_time" to "时间",
+)
+
+/** 默认就展开的维度（主题单独在第一行，这里只列设定）。 */
+private val DiscoverAlwaysVisibleDimensions = setOf("category_dim_role")
+
+/** 单个维度的胶囊串：首项「全部」表示不限，其后是该维度下发的选项。 */
+@Composable
+private fun DiscoverDimensionChips(
+    dimension: DiscoverDimension,
+    selected: String,
+    tagPrefix: String,
+    limit: Int = 24,
+    onPick: (String) -> Unit,
+) {
+    EditorialTagChip(
+        label = "全部",
+        selected = selected.isBlank(),
+        tag = "${tagPrefix}_all",
+    ) { onPick("") }
+    dimension.group.options
+        .filter { it.id.isNotBlank() }
+        .take(limit)
+        .forEach { option ->
+            val on = selected == option.id
+            EditorialTagChip(
+                label = option.label,
+                selected = on,
+                tag = "${tagPrefix}_${option.id}",
+            ) { onPick(if (on) "" else option.id) }
+        }
+}
+
+/**
+ * 一行筛选选项：只铺标签胶囊，不显示维度名（与主题行保持一致的视觉）。
+ * 维度身份靠 [DiscoverDimension.key] 区分（`select_items` 的键）。
+ */
+@Composable
+private fun DiscoverDimensionRow(
+    dimension: DiscoverDimension,
+    selected: String,
+    onPick: (String) -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth().testTag("discover_dim_${dimension.key}"),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Row(
+            modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            DiscoverDimensionChips(
+                dimension = dimension,
+                selected = selected,
+                tagPrefix = "discover_dim_${dimension.key}",
+                onPick = onPick,
+            )
         }
     }
 }

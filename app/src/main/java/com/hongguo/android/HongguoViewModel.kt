@@ -797,7 +797,10 @@ class HongguoViewModel internal constructor(application: Application, castTransp
     }
 
     fun selectFilter(key: String, value: String) {
-        if (key !in setOf("theme", "setting", "background", "sort", "gender", "status", "days")) return
+        val group = state.value.filterGroups.firstOrNull { it.key == key }
+        // 旧筛选键保持兼容；App §13.4 only_panel 下发的维度按 row.type 动态放行。
+        if (group == null && key !in setOf("theme", "setting", "background", "sort", "gender", "status", "days")) return
+        if (group != null && value.isNotBlank() && group.options.none { it.id == value }) return
         mutableState.update {
             val options = it.browseDraft.options.toMutableMap()
             if (value.isBlank() || options[key] == value) options.remove(key) else options[key] = value
@@ -1415,7 +1418,15 @@ class HongguoViewModel internal constructor(application: Application, castTransp
             val rows = try { repository.suggestions(query) }
                 catch (error: CancellationException) { throw error }
                 catch (_: Exception) { emptyList() }
-            if (state.value.query.trim() == query) mutableState.update { it.copy(suggestions = rows) }
+            if (state.value.query.trim() != query) return@launch
+            // 服务端联想单次固定 3 条（接口设计，非截断），这里补入匹配输入的历史词，
+            // 让联想列表有更多可选项；历史词排在服务端候选之后。
+            val merged = LinkedHashSet(rows)
+            state.value.searchHistory
+                .filter { it.contains(query, ignoreCase = true) && it != query }
+                .take(5)
+                .forEach(merged::add)
+            mutableState.update { it.copy(suggestions = merged.toList().take(8)) }
         }
     }
 

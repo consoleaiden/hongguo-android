@@ -96,6 +96,10 @@ internal fun SearchScreen(state: HongguoUiState, model: HongguoViewModel, trendi
         hadSuggestions = showSuggestions
         if (inserted && !wide) list.scrollToItem(0)
     }
+    // 换搜索词时回到顶部，避免沿用上一次结果的滚动位置（表现为首屏卡片被跳过）。
+    LaunchedEffect(state.searchedQuery) {
+        if (state.searchedQuery.isNotBlank()) list.scrollToItem(0)
+    }
     LoadAheadEffect(
         FeedState(
             items = state.results,
@@ -104,8 +108,9 @@ internal fun SearchScreen(state: HongguoUiState, model: HongguoViewModel, trendi
             hasMore = state.hasMore,
             error = state.searchError,
         ),
-        { list.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1 },
-        { list.layoutInfo.totalItemsCount },
+        // 列表是双列网格，可见项索引是「行」；换算成卡片索引让懒加载与封面预取按卡片计。
+        { (list.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1) * SEARCH_COLUMNS },
+        { (list.layoutInfo.totalItemsCount * SEARCH_COLUMNS).coerceAtMost(state.results.size + SEARCH_COLUMNS) },
         state.selectedCard == null,
         model::loadMore,
     )
@@ -418,14 +423,26 @@ private fun LazyListScope.searchResultItems(
             )
         }
     }
-    itemsIndexed(state.results, key = { _, item -> item.id }) { index, card ->
-        DramaResult(
-            card = card,
-            index = index,
-            highlightQuery = state.searchedQuery,
-            onPlay = { onPlay(card) },
-            onClick = { onOpen(card) },
-        )
+    // 双列网格：每行两项，保持 LazyListState 语义，加载更多的游标逻辑不受影响。
+    val rows = state.results.chunked(SEARCH_COLUMNS)
+    itemsIndexed(rows, key = { _, row -> row.first().id }) { rowIndex, row ->
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            row.forEachIndexed { column, card ->
+                DramaResult(
+                    card = card,
+                    index = rowIndex * SEARCH_COLUMNS + column,
+                    highlightQuery = state.searchedQuery,
+                    onPlay = { onPlay(card) },
+                    onClick = { onOpen(card) },
+                    modifier = Modifier.weight(1f),
+                )
+            }
+            // 末行只有一个结果时补一个等宽占位，避免卡片被拉成整行宽。
+            repeat(SEARCH_COLUMNS - row.size) { Spacer(Modifier.weight(1f)) }
+        }
     }
     state.searchError?.let { error ->
         item(key = "search_error") {
@@ -555,6 +572,12 @@ private fun SearchTrendingSection(trending: List<DramaCard>, onOpen: (DramaCard)
     }
 }
 
+/**
+ * 搜索结果卡片：竖版海报双列网格（对齐官方 App 搜索结果样式）。
+ *
+ * 结构：大封面 + 左下角「🔥热度」徽章 + 右上角集数角标 + 标题（≤2 行）+ 副信息行。
+ * 封面中央的播放按钮只在该结果可以直接起播时出现。
+ */
 @Composable
 internal fun DramaResult(
     card: DramaCard,
@@ -563,103 +586,113 @@ internal fun DramaResult(
     highlightQuery: String = "",
     onPlay: (() -> Unit)? = null,
     onClick: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
-    Surface(
-        onClick = onClick,
-        color = CardSurface,
-        shape = RoundedCornerShape(16.dp),
-        border = BorderStroke(1.dp, Line),
-        modifier = Modifier.fillMaxWidth().testTag(tag),
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(role = Role.Button, onClick = onClick)
+            .testTag(tag),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(12.dp),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(DramaPosterRatio)
+                .clip(RoundedCornerShape(10.dp))
+                .background(Cream),
         ) {
-            Box(
-                modifier = Modifier
-                    .width(76.dp)
-                    .aspectRatio(DramaPosterRatio)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(Cream),
-            ) {
-                Cover(card.cover, card.title, Modifier.fillMaxSize())
-                if (card.episodeCount > 0) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(34.dp)
-                            .align(Alignment.BottomCenter)
-                            .background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.72f)))),
-                    )
+            Cover(card.cover, card.title, Modifier.fillMaxSize())
+
+            if (card.heatText.isNotBlank()) {
+                // 底部渐变让白色热度文案在浅色海报上也可读。
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(58.dp)
+                        .align(Alignment.BottomCenter)
+                        .background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.66f)))),
+                )
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(start = 7.dp, end = 7.dp, bottom = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Icon(AppIcons.Fire, contentDescription = null, tint = Orange, modifier = Modifier.size(12.dp))
                     Text(
-                        text = "全${card.episodeCount}集",
+                        text = card.heatText,
                         color = Color.White,
-                        fontSize = 10.sp,
+                        fontSize = 11.sp,
                         fontWeight = FontWeight.Medium,
                         maxLines = 1,
-                        modifier = Modifier.align(Alignment.BottomStart).padding(horizontal = 6.dp, vertical = 4.dp),
-                    )
-                }
-            }
-            Column(
-                modifier = Modifier.weight(1f).heightIn(min = 106.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Text(
-                    text = highlightQueryText(card.title, highlightQuery, AccentText),
-                    color = Ink,
-                    fontSize = 15.sp,
-                    lineHeight = 21.sp,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                if (card.summary.isNotBlank()) {
-                    Text(
-                        text = card.summary,
-                        color = Muted,
-                        fontSize = 12.sp,
-                        lineHeight = 18.sp,
-                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-                Spacer(Modifier.weight(1f))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
+            }
+
+            if (card.episodeCount > 0) {
+                Text(
+                    text = "全${card.episodeCount}集",
+                    color = Color.White,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(6.dp)
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(Color.Black.copy(alpha = 0.45f))
+                        .padding(horizontal = 5.dp, vertical = 2.dp),
+                )
+            }
+
+            if (onPlay != null) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .size(38.dp)
+                        .clip(CircleShape)
+                        .background(Color.Black.copy(alpha = 0.42f))
+                        .clickable(role = Role.Button, onClick = onPlay)
+                        .testTag("${tag}_play"),
+                    contentAlignment = Alignment.Center,
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text("详情", color = Muted, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                        Icon(AppIcons.ChevronRight, contentDescription = null, tint = Muted, modifier = Modifier.size(15.dp))
-                    }
-                    if (onPlay != null) {
-                        Box(
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .background(Orange)
-                                .clickable(role = Role.Button, onClick = onPlay)
-                                .padding(horizontal = 12.dp, vertical = 6.dp),
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(3.dp),
-                            ) {
-                                Icon(AppIcons.PlayFilled, contentDescription = null, tint = OnOrange, modifier = Modifier.size(13.dp))
-                                Text("立即看", color = OnOrange, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                            }
-                        }
-                    } else if (card.episodeCount > 0) {
-                        Text("全 ${card.episodeCount} 集", color = AccentText, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                    }
+                    Icon(AppIcons.PlayFilled, contentDescription = "立即播放", tint = Color.White, modifier = Modifier.size(18.dp))
                 }
             }
+        }
+
+        Text(
+            text = highlightQueryText(card.title, highlightQuery, AccentText),
+            color = Ink,
+            fontSize = 14.sp,
+            lineHeight = 19.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = 1.dp),
+        )
+
+        val note = card.tagsText.ifBlank { if (card.episodeCount > 0) "全 ${card.episodeCount} 集" else "" }
+        if (note.isNotBlank()) {
+            Text(
+                text = note,
+                color = AccentText,
+                fontSize = 11.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(horizontal = 1.dp),
+            )
         }
     }
 }
 
 internal const val DramaPosterRatio = 7f / 10f
+
+/** 搜索结果网格列数（竖屏双列，与官方 App 搜索结果一致）。 */
+private const val SEARCH_COLUMNS = 2
 
 @Composable
 internal fun PosterImage(url: String, modifier: Modifier, contentScale: ContentScale = ContentScale.Fit) {

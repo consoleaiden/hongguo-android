@@ -1,6 +1,14 @@
 package com.hongguo.android
 
+import com.hongguo.account.appapi.AppDiscoveryClient
+import com.hongguo.account.appapi.AppFilterPage
+import com.hongguo.account.appapi.AppFilterRow
+import com.hongguo.account.appapi.AppRankPage
+import com.hongguo.account.appapi.AppSearchClient
+import com.hongguo.account.appapi.AppSearchTab
+import com.hongguo.account.appapi.AppVideoCard
 import com.hongguo.account.protocol.RankBoard
+import com.hongguo.account.protocol.RankEntry
 import com.hongguo.account.protocol.RankPage
 import com.hongguo.account.protocol.RelatedWork
 import com.hongguo.account.protocol.UpcomingRankPage
@@ -36,6 +44,10 @@ data class DramaCard(
     val summary: String,
     val firstEpisodeVid: String = "",
     val commentCount: Long = 0,
+    /** 官方热度文案（如「5316万热度」），封面左下角徽章使用；无数据时为空。 */
+    val heatText: String = "",
+    /** 副信息（评分/收藏/上榜等），搜索结果标题下方一行展示；无数据时为空。 */
+    val tagsText: String = "",
 )
 
 data class Episode(val id: String, val index: Int, val title: String, val commentCount: Long = 0)
@@ -128,6 +140,13 @@ class DramaRepository {
         }
 
     suspend fun filters(genre: String): List<FilterGroup> = runInterruptible(Dispatchers.IO) {
+        // 文档 §13.4：维度与选项全部由 only_panel 下发，row.type 即 select_items 的键名，禁止硬编码词表。
+        val app = guard { appDiscovery.filterPanel(filterScene(genre)).mapNotNull { it.toFilterGroup() } }
+        if (!app.isNullOrEmpty()) {
+            appFilterMode = true
+            return@runInterruptible app
+        }
+        appFilterMode = false
         DiscoveryMapper.filterGroups(Client.filters(genre))
     }
 
@@ -135,6 +154,10 @@ class DramaRepository {
         runInterruptible(Dispatchers.IO) {
             val start = offset.coerceAtLeast(0)
             val seen = DiscoveryMapper.seenTail(seenIds)
+            if (useAppFilter(selection)) {
+                val page = guard { appFilterPage(selection, start, seen) }
+                if (page != null) return@runInterruptible page
+            }
             val page = Client.browsePage(selection.genre, DiscoveryMapper.options(selection), seen, start)
             DiscoveryMapper.page(page.items, page.hasMore, page.nextSkip, start, seen)
         }
@@ -148,6 +171,35 @@ class DramaRepository {
         }
 
     suspend fun search(query: String, offset: Int): DramaPage = runInterruptible(Dispatchers.IO) {
+        // 文档 §6.1 search/tab/v：默认只取「剧集」tab（29），无需综合/视频/讨论等多 tab。
+        // 翻页必须回传首屏的 search_id + passback，否则服务端重发首屏；offset=0 视为新搜索。
+        val start = offset.coerceAtLeast(0)
+        val cursor = synchronized(searchLock) { searchCursor }?.takeIf { start > 0 && it.query == query }
+        val app = guard {
+            appCatalog.search(
+                keyword = query,
+                tabType = AppSearchTab.SERIES.type,
+                offset = start,
+                searchId = cursor?.searchId.orEmpty(),
+                passback = cursor?.passback.orEmpty(),
+            )
+        }
+        if (app != null && app.items.isNotEmpty()) {
+            synchronized(searchLock) {
+                searchCursor = SearchCursor(
+                    query = query,
+                    tabType = AppSearchTab.SERIES.type,
+                    searchId = app.searchId,
+                    passback = app.passback,
+                    nextOffset = app.nextOffset,
+                )
+            }
+            return@runInterruptible DramaPage(
+                items = app.items.map { it.toDramaCard() },
+                hasMore = app.hasMore && app.nextOffset > start,
+                nextOffset = app.nextOffset,
+            )
+        }
         val page = Client.searchPage(query, 20, offset)
         val cards = page.items.mapNotNull { raw ->
             val item = Json.optObj(raw) ?: return@mapNotNull null
@@ -168,8 +220,188 @@ class DramaRepository {
         .retryOnConnectionFailure(false).followRedirects(false).followSslRedirects(false).build() }
     private val relatedClient by lazy { RelatedWorksClient(publicHttp) }
     private val websiteClient by lazy { WebsiteCatalogClient(publicHttp) }
+    /** App 7.4.9.32 搜索接口（APP_API_DELIVERY.md §6）。 */
+    private val appCatalog by lazy { AppSearchClient(publicHttp) }
+    /** App 7.4.9.32 榜单 / 筛选接口（APP_API_DELIVERY.md §13.2 / §13.4）。 */
+    private val appDiscovery by lazy { AppDiscoveryClient(publicHttp) }
 
-    suspend fun rank(board: RankBoard, page: Int): RankPage = runInterruptible(Dispatchers.IO) { websiteClient.rank(board, page) }
+    /** 最近一次筛选面板是否成功取自 App `only_panel`（决定 browse 走 App 还是旧接口）。 */
+    @Volatile private var appFilterMode = false
+
+    /** 搜索翻页游标：App `search/tab/v` 翻页必须回传 `search_id` + `passback`。 */
+    private data class SearchCursor(
+        val query: String,
+        val tabType: Int,
+        val searchId: String,
+        val passback: String,
+        val nextOffset: Int,
+    )
+    private val searchLock = Any()
+    @Volatile private var searchCursor: SearchCursor? = null
+
+    /** 榜单 App 翻页游标：`cell_id`+`session_id`+`rank_version` 缺一服务端会重发首屏。 */
+    private data class RankCursor(
+        val board: RankBoard,
+        val page: Int,
+        val cellId: String,
+        val rankVersion: Long,
+        val sessionId: String,
+        val nextOffset: Int,
+        val selected: String,
+    )
+    private val rankLock = Any()
+    @Volatile private var rankCursor: RankCursor? = null
+
+    /**
+     * 榜单页（文档 §13.2）：优先 App `plan/v?from=video_ranklist` + `cell/change/v` 翻页，
+     * 任何环节失败都回退官网 [WebsiteCatalogClient.rank]，保证榜单不会因为新通道失效而空白。
+     */
+    suspend fun rank(board: RankBoard, page: Int): RankPage = runInterruptible(Dispatchers.IO) {
+        val safePage = page.coerceAtLeast(1)
+        val result = guard {
+            if (safePage <= 1) {
+                val selected = rankSelection(board)
+                appDiscovery.rank(selected, selected).also { reply ->
+                    synchronized(rankLock) {
+                        rankCursor = RankCursor(board, 1, reply.cellId, reply.rankVersion,
+                            reply.sessionId, reply.nextOffset, selected)
+                    }
+                }
+            } else {
+                val cursor = synchronized(rankLock) { rankCursor }?.takeIf {
+                    it.board == board && it.page == safePage - 1 && it.cellId.isNotBlank()
+                } ?: return@guard null
+                appDiscovery.rankCellChange(
+                    cellId = cursor.cellId, offset = cursor.nextOffset, sessionId = cursor.sessionId,
+                    rankVersion = cursor.rankVersion, selected = cursor.selected,
+                ).also { reply ->
+                    synchronized(rankLock) {
+                        rankCursor = cursor.copy(
+                            page = safePage,
+                            cellId = reply.cellId.ifBlank { cursor.cellId },
+                            rankVersion = reply.rankVersion.takeIf { it > 0 } ?: cursor.rankVersion,
+                            sessionId = reply.sessionId.ifBlank { cursor.sessionId },
+                            nextOffset = maxOf(reply.nextOffset, cursor.nextOffset),
+                        )
+                    }
+                }
+            }
+        }
+        if (result == null || result.items.isEmpty()) websiteClient.rank(board, safePage)
+        else appRankPage(result, safePage)
+    }
+
+    // ==================== App 接口映射与兜底 ====================
+
+    /** App 通道尽力而为：网络/格式/业务错误一律视为不可用，交由调用方回退旧路径。 */
+    private inline fun <T> guard(block: () -> T): T? = try {
+        block()
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (interrupted: java.io.InterruptedIOException) {
+        if (Thread.currentThread().isInterrupted) throw interrupted
+        null
+    } catch (_: Exception) {
+        null
+    }
+
+    /**
+     * 榜单页 → [RankPage]。榜单翻页游标是「页」而不是偏移量，
+     * 因此 `hasMore` 为真时把总页数报成 `current + 1`，界面的「下一页」按钮据此继续请求。
+     */
+    private fun appRankPage(page: AppRankPage, current: Int): RankPage {
+        val entries = page.items.mapIndexed { index, card ->
+            RankEntry(
+                series = com.hongguo.account.protocol.Series(
+                    id = card.seriesId,
+                    title = card.title.ifBlank { "未命名短剧" },
+                    cover = card.cover,
+                    description = card.description.ifBlank { card.subTitle },
+                    badge = card.heatText.ifBlank { if (card.episodeCount > 0) "全 ${card.episodeCount} 集" else "" },
+                    tags = card.tags.joinToString(" · "),
+                ),
+                rank = card.rank.takeIf { it > 0 } ?: (index + 1),
+                heat = card.heatText,
+                episodeCount = card.episodeCount,
+            )
+        }
+        val total = if (page.hasMore && entries.isNotEmpty()) current + 1 else current
+        return RankPage(entries, current, total)
+    }
+
+    /** 筛选场景：漫剧 / AI 剧与默认列表的维度数量不同（§13.4：ai_series 少「画风」）。 */
+    private fun filterScene(genre: String): String = when (genre) {
+        "comic_series" -> "comic_series"
+        "ai_series" -> "ai_series"
+        else -> "default"
+    }
+
+    /** `row.type` → 界面筛选组；首项补「全部」表示不限（空 id）。 */
+    private fun AppFilterRow.toFilterGroup(): FilterGroup? {
+        if (type.isBlank()) return null
+        val opts = ArrayList<FilterOption>(options.size + 1)
+        opts.add(FilterOption("", "全部"))
+        options.forEach { option ->
+            val id = option.id.trim()
+            val name = option.name.trim()
+            if (name.isEmpty()) return@forEach
+            // 「不限」「全部」这类选项等价于空 id，避免把哨兵值当真实筛选条件传给服务端。
+            val unlimited = id.isEmpty() || name == "不限" || name.startsWith("全部") || id.equals("all", true)
+            val normalized = if (unlimited) "" else id
+            if (opts.none { it.id == normalized }) opts.add(FilterOption(normalized, name))
+        }
+        if (opts.size <= 1) return null
+        return FilterGroup(type, rowName.ifBlank { type }, opts)
+    }
+
+    /** App 面板维度就绪、或选择里含 App 专属维度时，browse 走 `only_content`。 */
+    private fun useAppFilter(selection: BrowseSelection): Boolean {
+        if (appFilterMode) return true
+        val appKeys = setOf("genre", "category_dim_art_style", "category_dim_theme", "category_dim_role",
+            "category_dim_epoch", "content_type", "update_status", "online_time", "sort")
+        return selection.options.keys.any { it in appKeys }
+    }
+
+    /** 文档 §13.4 `only_content`：`select_items` 的键直接用 `row.type`，空值视为不限。 */
+    private fun appFilterPage(selection: BrowseSelection, offset: Int, seen: List<String>): DramaPage? {
+        val picked = selection.options.mapValues { it.value.trim() }.filterValues { it.isNotEmpty() }
+        val select = LinkedHashMap<String, List<String>>()
+        for ((key, value) in picked) {
+            val values = value.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+            if (values.isNotEmpty()) select[key] = values
+        }
+        val genre = picked["genre"] ?: selection.genre
+        if (genre.isNotBlank() && select["genre"] == null) select["genre"] = listOf(genre)
+        val page: AppFilterPage = appDiscovery.filterContent(
+            selectItems = select, offset = offset, limit = DiscoveryMapper.PAGE_SIZE,
+            filterIds = seen, reqScene = filterScene(genre),
+        )
+        if (page.items.isEmpty()) return null
+        val seenSet = seen.toHashSet()
+        val fresh = page.items.map { it.toDramaCard() }.filterNot { it.id in seenSet }
+        val cursor = maxOf(page.nextOffset, offset)
+        return DramaPage(fresh, page.hasMore && fresh.isNotEmpty() && cursor > offset, cursor)
+    }
+
+    private fun AppVideoCard.toDramaCard(): DramaCard = DramaCard(
+        id = seriesId,
+        title = title.ifBlank { "未命名短剧" },
+        cover = cover,
+        episodeCount = episodeCount,
+        summary = description.ifBlank { subTitle },
+        firstEpisodeVid = vid.trim().takeIf { it.matches(Regex("[0-9]{1,30}")) }.orEmpty(),
+        heatText = heatText,
+        // 标签行优先用副信息（评分/收藏/上榜），退化为副标题。
+        tagsText = tags.take(2).joinToString(" · ").ifBlank { subTitle },
+    )
+
+    /** 榜单类型：`ALL` 走默认热播榜；其余用实测下发的 selector_item_id。 */
+    private fun rankSelection(board: RankBoard): String = when (board) {
+        RankBoard.ALL -> AppDiscoveryClient.RANK_HOT
+        RankBoard.REAL -> "human"
+        RankBoard.COMIC -> "comic_series_rank"
+        RankBoard.AI -> "ai_playlet"
+    }
 
     internal suspend fun calendarUpcoming(page: Int): UpcomingRankPage =
         runInterruptible(Dispatchers.IO) { websiteClient.upcomingRank(page) }
@@ -178,7 +410,11 @@ class DramaRepository {
         ActorRankCatalog.page(board, cursor)
     }
 
-    suspend fun suggestions(query: String): List<String> = runInterruptible(Dispatchers.IO) { websiteClient.suggestions(query) }
+    /** 搜索联想优先走 App §6.2 `search/cue/v`，为空或失败时回退官网建议接口。 */
+    suspend fun suggestions(query: String): List<String> = runInterruptible(Dispatchers.IO) {
+        val app = guard { appCatalog.searchCue(query) }.orEmpty()
+        if (app.isNotEmpty()) app else websiteClient.suggestions(query)
+    }
 
     suspend fun related(id: String): List<RelatedWork> = runInterruptible(Dispatchers.IO) { relatedClient.related(id) }
 

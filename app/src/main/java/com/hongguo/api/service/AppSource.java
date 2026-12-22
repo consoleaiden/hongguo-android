@@ -904,6 +904,44 @@ public final class AppSource {
         return signQuery(base, q, body, nowMs, hardware.userAgent(), sent);
     }
 
+    /**
+     * App 7.4.9.32 通用接口签名（对应 APP_API_DELIVERY.md §2.2/§2.3）。
+     *
+     * 与推荐流共用注册身份、设备画像与 PureSign 签名（x-gorgon / x-argus / x-ladon），
+     * 仅把版本号提升到文档实测的 74932，并允许调用方补充业务 query 参数。
+     * 身份字段与版本字段在合并后被固定，避免调用方误改设备画像。
+     */
+    public static SignedPlayback signApp(String base, PlaybackDevice.Identity identity,
+            Map<String, String> params, byte[] body, String cookie, long nowMs,
+            String versionCode, String versionName) {
+        AndroidPlaybackProfile.Hardware hardware =
+                identity.hardware != null ? identity.hardware : AndroidPlaybackProfile.DEFAULT_HARDWARE;
+        Map<String, String> q = identityQuery(identity, hardware);
+        q.put("cdid", identity.cdid);
+        if (identity.egdi != null && !identity.egdi.isEmpty()) q.put("klink_egdi", identity.egdi);
+        if (params != null) {
+            for (Map.Entry<String, String> entry : params.entrySet()) {
+                if (entry.getKey() != null && entry.getValue() != null) q.put(entry.getKey(), entry.getValue());
+            }
+        }
+        q.remove("_rticket");
+        // 注册身份与文档版本优先，调用方参数不能改写。
+        q.put("device_id", identity.deviceId);
+        q.put("iid", identity.iid);
+        q.put("aid", "8662");
+        q.put("app_name", "novelread");
+        q.put("version_code", versionCode);
+        q.put("version_name", versionName);
+        q.put("manifest_version_code", versionCode);
+        q.put("update_version_code", versionCode);
+        q.put("pv_player", versionCode);
+        String sent = cookie == null || cookie.isEmpty() ? identity.cookie : cookie;
+        String ua = "com.phoenix.read/" + versionCode + " (Linux; U; Android " + AndroidPlaybackProfile.OS_VERSION
+                + "; zh_CN_#Hans; " + hardware.headerModel(hardware.model) + "; Build/"
+                + AndroidPlaybackProfile.BUILD + ";tt-ok/3.12.13.20)";
+        return signQuery(base, q, body, nowMs, ua, sent);
+    }
+
     private static Map<String, String> identityQuery(PlaybackDevice.Identity identity, AndroidPlaybackProfile.Hardware hardware) {
         Map<String, String> q = new LinkedHashMap<>();
         q.put("iid", identity.iid);
