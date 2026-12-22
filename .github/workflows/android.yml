@@ -1,0 +1,219 @@
+name: Build & Release Multi-Platform APK
+
+# 推送代码 → 自动构建多架构 APK → 自动发布到 Releases（含 update.json）
+#   · 打 v* 标签：发布正式版本 Release（tag = vX.Y.Z）
+#   · 推送 main/master：滚动更新 `latest` Release（供客户端 releases/latest/download/update.json 检查更新）
+# 更新检查地址：BuildConfig.UPDATE_MANIFEST_URL → 本仓库 releases/latest/download/update.json
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+# 同一分支的新推送取消上一次未完成的构建，避免发布冲突与额度浪费
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write   # 创建 Release / 上传资产 / 删除滚动 Release
+
+env:
+  GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx4g -Dorg.gradle.parallel=true"
+
+jobs:
+  build:
+    name: Assemble & publish
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          # compileSdk = 36；build-tools 由 AGP 自行选择并自动安装
+          packages: 'platforms;android-36'
+
+      - name: Set up Gradle (with build cache)
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/master' }}
+
+      # 版本号与发布标签：
+      #   · 标签 vX.Y.Z → versionName=X.Y.Z，versionCode=X*10000+Y*100+Z，Release tag 用 vX.Y.Z
+      #   · 分支推送    → versionName=0.9.4-build.<run>，versionCode=67+run，Release tag 用 latest（滚动更新）
+      - name: Resolve version and release tag
+        id: version
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            NAME="${GITHUB_REF_NAME#v}"
+            CODE=$(python3 - "$NAME" <<'PY'
+          import os, re, sys
+          name = sys.argv[1]
+          m = re.match(r'^(\d+)\.(\d+)\.(\d+)$', name)
+          if not m:
+              print(67 + int(os.environ.get('GITHUB_RUN_NUMBER', '1')))
+          else:
+              major, minor, patch = (int(x) for x in m.groups())
+              print(major * 10000 + minor * 100 + patch)
+          PY
+            )
+            TAG="${GITHUB_REF_NAME}"
+            IS_TAG=true
+          else
+            NAME="0.9.4-build.${GITHUB_RUN_NUMBER}"
+            CODE=$((67 + GITHUB_RUN_NUMBER))
+            TAG="latest"
+            IS_TAG=false
+          fi
+          {
+            echo "name=$NAME"
+            echo "code=$CODE"
+            echo "tag=$TAG"
+            echo "is_tag=$IS_TAG"
+          } >> "$GITHUB_OUTPUT"
+          echo "版本: $NAME ($CODE) → Release tag: $TAG"
+
+      # 可选正式签名：配置 Secrets 后自动启用；未配置则回退 debug 证书，产物依然可直接安装
+      - name: Decode signing keystore
+        id: keystore
+        if: ${{ env.ANDROID_KEYSTORE_BASE64 != '' }}
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          echo "path=$RUNNER_TEMP/release.jks" >> "$GITHUB_OUTPUT"
+
+      - name: Build release APKs (arm64-v8a / armeabi-v7a / x86_64 / universal)
+        env:
+          ANDROID_KEYSTORE_PATH: ${{ steps.keystore.outputs.path }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          ./gradlew :app:assembleRelease \
+            -PabiSplits=true \
+            -PupdateRepository="${{ github.repository }}" \
+            -PappVersionName="${{ steps.version.outputs.name }}" \
+            -PappVersionCode="${{ steps.version.outputs.code }}" \
+            --no-daemon --stacktrace
+
+      - name: Collect and rename APKs
+        env:
+          VERSION_NAME: ${{ steps.version.outputs.name }}
+        run: |
+          set -euo pipefail
+          OUT="dist"
+          mkdir -p "$OUT"
+          SRC="app/build/outputs/apk/release"
+          # AGP 拆分产物命名形如 app-arm64-v8a-release.apk；未拆分时是 app-release.apk
+          shopt -s nullglob
+          for f in "$SRC"/*.apk; do
+            base="$(basename "$f" .apk)"
+            case "$base" in
+              *arm64-v8a*) suffix="arm64-v8a" ;;
+              *armeabi-v7a*) suffix="armeabi-v7a" ;;
+              *x86_64*) suffix="x86_64" ;;
+              *universal*) suffix="universal" ;;
+              *) suffix="universal" ;;
+            esac
+            cp "$f" "$OUT/hongguo-android-${VERSION_NAME}-${suffix}.apk"
+          done
+          shopt -u nullglob
+          if [ -z "$(ls -A "$OUT")" ]; then
+            echo "未找到 APK 产物" >&2
+            ls -R "$SRC" >&2 || true
+            exit 1
+          fi
+          ls -lh "$OUT"
+          sha256sum "$OUT"/*.apk
+
+      # update.json 的 apkUrl 必须是 https://github.com/<repo>/releases/download/<tag>/<file>.apk
+      # 因此这里用最终发布标签（vX.Y.Z 或 latest）拼 URL。
+      - name: Generate update.json
+        env:
+          VERSION_NAME: ${{ steps.version.outputs.name }}
+          VERSION_CODE: ${{ steps.version.outputs.code }}
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import datetime, hashlib, json, os, pathlib
+
+          name = os.environ['VERSION_NAME']
+          code = int(os.environ['VERSION_CODE'])
+          repo = os.environ['GITHUB_REPOSITORY']
+          tag = os.environ['RELEASE_TAG']
+          dist = pathlib.Path('dist')
+          apks = sorted(dist.glob('*.apk'))
+          universal = next((p for p in apks if 'universal' in p.name), apks[0])
+          digest = hashlib.sha256(universal.read_bytes()).hexdigest()
+          manifest = {
+              "schemaVersion": 1,
+              "applicationId": "com.hongguo.android",
+              "versionCode": code,
+              "versionName": name,
+              "apkUrl": f"https://github.com/{repo}/releases/download/{tag}/{universal.name}",
+              "sha256": digest,
+              "sizeBytes": universal.stat().st_size,
+              "minSdk": 26,
+              "notes": f"{name} 自动构建。各架构安装包见同一 Release 的其它资产。",
+              "publishedAt": datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
+          }
+          pathlib.Path('dist/update.json').write_text(
+              json.dumps(manifest, ensure_ascii=False, indent=2), encoding='utf-8')
+          print(json.dumps(manifest, ensure_ascii=False, indent=2))
+          PY
+
+      - name: Upload APK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: hongguo-android-${{ steps.version.outputs.name }}
+          path: |
+            dist/*.apk
+            dist/update.json
+          if-no-files-found: error
+          retention-days: 30
+
+      # 滚动发布：分支推送复用 `latest` 标签，先删旧 Release 再重建，避免资产不断堆积
+      - name: Drop previous rolling release
+        if: ${{ steps.version.outputs.is_tag == 'false' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+        run: gh release delete "$RELEASE_TAG" --yes --cleanup-tag || true
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          name: ${{ steps.version.outputs.is_tag == 'true' && steps.version.outputs.name || format('latest build ({0})', steps.version.outputs.name) }}
+          target_commitish: ${{ github.sha }}
+          draft: false
+          prerelease: false
+          make_latest: true
+          generate_release_notes: ${{ steps.version.outputs.is_tag == 'true' }}
+          files: |
+            dist/*.apk
+            dist/update.json
+          body: |
+            ## 红果 Android ${{ steps.version.outputs.name }}
+
+            - versionCode: `${{ steps.version.outputs.code }}`
+            - 架构：`arm64-v8a` / `armeabi-v7a` / `x86_64` / `universal`
+            - 客户端更新检查：`https://github.com/${{ github.repository }}/releases/latest/download/update.json`
+
+            **安装说明**：真机建议 `arm64-v8a`；模拟器（MuMu 等 x86_64）用 `x86_64`；
+            不确定架构时用 `universal`（体积最大，兼容全部设备）。
