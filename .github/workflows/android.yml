@@ -92,16 +92,18 @@ jobs:
         id: keystore
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
         run: |
           set -euo pipefail
-          if [ -z "${ANDROID_KEYSTORE_BASE64}" ]; then
+          if [ -z "${ANDROID_KEYSTORE_BASE64:-}" ]; then
             echo "::warning::未配置 ANDROID_KEYSTORE_BASE64，本次使用 debug 签名，产物之间签名不一致、无法互相覆盖安装"
             exit 0
           fi
           echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
           echo "keystore 已解码并校验："
           keytool -list -keystore "$RUNNER_TEMP/release.jks" \
-            -storepass "${ANDROID_KEYSTORE_PASSWORD}" -alias "${ANDROID_KEY_ALIAS}" | tail -3
+            -storepass "${ANDROID_KEYSTORE_PASSWORD:-}" -alias "${ANDROID_KEY_ALIAS:-hongguo}" | tail -3
           echo "path=$RUNNER_TEMP/release.jks" >> "$GITHUB_OUTPUT"
 
       - name: Build release APKs (arm64-v8a / armeabi-v7a / x86_64 / universal)
