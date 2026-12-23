@@ -129,12 +129,18 @@ jobs:
       # 打印产物证书指纹，便于确认多次构建签名一致（覆盖安装的前提）
       - name: Print APK signing fingerprints
         run: |
-          set -euo pipefail
-          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)"
+          set -uo pipefail
+          APKSIGNER="$(find "${ANDROID_HOME}/build-tools" -name apksigner 2>/dev/null | sort -V | tail -1 || true)"
+          if [ -z "${APKSIGNER}" ]; then
+            echo "::warning::未找到 apksigner，跳过指纹打印"
+            exit 0
+          fi
+          shopt -s nullglob
           for f in app/build/outputs/apk/release/*.apk; do
             echo "--- $f"
-            "$APKSIGNER" verify --print-certs "$f" | grep -E "SHA-256 digest|DN:" || true
+            "${APKSIGNER}" verify --print-certs "$f" | grep -E "SHA-256 digest|DN:" || true
           done
+          shopt -u nullglob
 
       - name: Collect and rename APKs
         env:
