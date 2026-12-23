@@ -84,15 +84,24 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           echo "版本: $NAME ($CODE) → Release tag: $TAG"
 
-      # 可选正式签名：配置 Secrets 后自动启用；未配置则回退 debug 证书，产物依然可直接安装
+      # 固定签名：base64 -> 临时 keystore 文件。
+      # 注意：这里不能用 `if: ${{ env.ANDROID_KEYSTORE_BASE64 != '' }}`——
+      # step 级 env 在 if 求值时尚不可见，条件恒为 false，签名步骤会被永久跳过。
+      # 改为在 run 内判断：没配 secret 时输出警告并让 path 为空，Gradle 自动回退 debug 签名。
       - name: Decode signing keystore
         id: keystore
-        if: ${{ env.ANDROID_KEYSTORE_BASE64 != '' }}
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         run: |
           set -euo pipefail
+          if [ -z "${ANDROID_KEYSTORE_BASE64}" ]; then
+            echo "::warning::未配置 ANDROID_KEYSTORE_BASE64，本次使用 debug 签名，产物之间签名不一致、无法互相覆盖安装"
+            exit 0
+          fi
           echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          echo "keystore 已解码并校验："
+          keytool -list -keystore "$RUNNER_TEMP/release.jks" \
+            -storepass "${ANDROID_KEYSTORE_PASSWORD}" -alias "${ANDROID_KEY_ALIAS}" | tail -3
           echo "path=$RUNNER_TEMP/release.jks" >> "$GITHUB_OUTPUT"
 
       - name: Build release APKs (arm64-v8a / armeabi-v7a / x86_64 / universal)
@@ -103,12 +112,27 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
+          if [ -n "${ANDROID_KEYSTORE_PATH}" ]; then
+            echo "使用固定 keystore 签名: ${ANDROID_KEYSTORE_PATH}"
+          else
+            echo "::warning::使用 debug 签名（未配置签名 Secrets）"
+          fi
           ./gradlew :app:assembleRelease \
             -PabiSplits=true \
             -PupdateRepository="${{ github.repository }}" \
             -PappVersionName="${{ steps.version.outputs.name }}" \
             -PappVersionCode="${{ steps.version.outputs.code }}" \
             --no-daemon --stacktrace
+
+      # 打印产物证书指纹，便于确认多次构建签名一致（覆盖安装的前提）
+      - name: Print APK signing fingerprints
+        run: |
+          set -euo pipefail
+          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)"
+          for f in app/build/outputs/apk/release/*.apk; do
+            echo "--- $f"
+            "$APKSIGNER" verify --print-certs "$f" | grep -E "SHA-256 digest|DN:" || true
+          done
 
       - name: Collect and rename APKs
         env:
