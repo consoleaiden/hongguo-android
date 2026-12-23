@@ -20,6 +20,55 @@ enum class RankBoard(val label: String, val route: String) {
 data class RankEntry(val series: Series, val rank: Int, val heat: String, val episodeCount: Int)
 data class RankPage(val entries: List<RankEntry>, val page: Int, val totalPages: Int)
 
+/**
+ * 官网联想词（`/incent_resource/suggestion`）。
+ *
+ * [cover]/[seriesId] 非空表示这是可直达剧集的条目，UI 可展示封面与「季 · 分类 · 热度」副标题；
+ * `word_type=common_query` 的条目只有标题，用作普通搜索词。
+ */
+data class WebSuggestion(
+    val title: String,
+    val wordType: String = "",
+    val cover: String = "",
+    val seriesId: String = "",
+    val categories: List<String> = emptyList(),
+    val heatText: String = "",
+    val episodeText: String = "",
+) {
+    /** 是否有可渲染的封面（官方 App 只给前几条带图条目显示封面）。 */
+    val hasArtwork: Boolean get() = cover.isNotBlank()
+
+    /** 副标题：`第5季 · 玄幻 · 5316万热度`，缺项自动省略。 */
+    val subtitle: String
+        get() = listOfNotNull(seasonLabel(), categories.firstOrNull(), heatText.ifBlank { null })
+            .joinToString(" · ")
+
+    /** 从剧名里抽出「第N季」，中文数字统一成阿拉伯数字（与官方展示一致）。 */
+    private fun seasonLabel(): String? {
+        val match = SEASON.find(title) ?: return null
+        val raw = match.groupValues[1]
+        val number = raw.toIntOrNull() ?: chineseNumber(raw)
+        return if (number != null) "第${number}季" else null
+    }
+
+    private fun chineseNumber(text: String): Int? {
+        val digits = mapOf('零' to 0, '一' to 1, '二' to 2, '三' to 3, '四' to 4,
+            '五' to 5, '六' to 6, '七' to 7, '八' to 8, '九' to 9)
+        if (text.isEmpty()) return null
+        if ('十' !in text) {
+            return text.fold(0) { acc, ch -> acc * 10 + (digits[ch] ?: return null) }
+        }
+        val parts = text.split('十')
+        val tens = if (parts[0].isEmpty()) 1 else digits[parts[0].last()] ?: return null
+        val ones = if (parts.size > 1 && parts[1].isNotEmpty()) digits[parts[1].last()] ?: return null else 0
+        return tens * 10 + ones
+    }
+
+    private companion object {
+        val SEASON = Regex("第([一二三四五六七八九十\\d]{1,3})季")
+    }
+}
+
 internal data class UpcomingRankEntry(
     val series: Series,
     val rank: Int,
@@ -49,6 +98,20 @@ class WebsiteCatalogClient internal constructor(http: OkHttpClient, private val 
         val url = base.resolve("/incent_resource/suggestion")!!.newBuilder().addQueryParameter("app_id", "8662")
             .addQueryParameter("web_id", webId).addQueryParameter("query", clean).build()
         return transport.execute(request(url, "application/json")) { WebsiteCatalog.parseSuggestions(parseObject(cloudResponse(it))) }
+    }
+
+    /**
+     * 富联想：同一个官网接口，保留封面/热度/分类/集数/`series_id`。
+     * 实测单次 10 条（Arm 无需签名，`/api/search/suggestion` 才要 a_bogus 且已不可用）。
+     */
+    fun richSuggestions(query: String, limit: Int = 10): List<WebSuggestion> {
+        val clean = query.trim()
+        if (clean.isEmpty() || clean.length > 80) return emptyList()
+        val url = base.resolve("/incent_resource/suggestion")!!.newBuilder().addQueryParameter("app_id", "8662")
+            .addQueryParameter("web_id", webId).addQueryParameter("query", clean).build()
+        return transport.execute(request(url, "application/json")) {
+            WebsiteCatalog.parseRichSuggestions(parseObject(cloudResponse(it)), limit)
+        }
     }
 
     private fun request(url: HttpUrl, accept: String) = Request.Builder().url(url)
@@ -141,6 +204,39 @@ internal object WebsiteCatalog {
         root.optJSONArray("suggest_list")?.objects().orEmpty().map { row ->
             row.str("name").ifBlank { row.optJSONArray("display_words")?.optString(0).orEmpty() }.trim()
         }.filter { it.isNotBlank() && it.length <= 80 }.distinct().take(8)
+
+    /**
+     * 富联想词：官网 `/incent_resource/suggestion` 的完整解析。
+     *
+     * 实测单次返回 10 条，其中 `word_type=short_play_name` 的条目带 `video_data`
+     * （封面 / 热度 / 分类 / 集数 / series_id），`word_type=common_query` 只有纯文字。
+     * 因此可以在联想列表里给出「封面 + 剧名 + 季·分类·热度」的富卡片，而非纯文字。
+     */
+    fun parseRichSuggestions(root: JSONObject, limit: Int = 10): List<WebSuggestion> =
+        root.optJSONArray("suggest_list")?.objects().orEmpty().mapNotNull { row ->
+            val title = row.str("name")
+                .ifBlank { row.optJSONArray("display_words")?.optString(0).orEmpty() }
+                .trim()
+            if (title.isBlank() || title.length > 80) return@mapNotNull null
+            val video = row.optJSONObject("video_data") ?: JSONObject()
+            WebSuggestion(
+                title = title,
+                wordType = row.str("word_type"),
+                cover = cleanUrl(
+                    video.str("cover").ifBlank {
+                        video.str("thumb_url").ifBlank { video.str("series_cover") }
+                    },
+                ),
+                seriesId = video.str("series_id").ifBlank { row.str("keyword") }.takeIf { it.matches(Regex("[0-9]{1,30}")) }.orEmpty(),
+                categories = video.optJSONArray("category_list")?.objects().orEmpty()
+                    .mapNotNull { it.str("name").takeIf(String::isNotBlank) },
+                heatText = video.optJSONObject("hot_score_data")?.str("text")
+                    .orEmpty()
+                    .ifBlank { video.str("hot_score_text") },
+                episodeText = video.str("episode_right_text")
+                    .ifBlank { video.optInt("episode_cnt", 0).takeIf { it > 0 }?.let { "全${it}集" }.orEmpty() },
+            )
+        }.distinctBy { it.title }.take(limit)
 
     private fun decodeEntities(value: String) = value.replace("&quot;", "\"").replace("&#x27;", "'").replace("&#39;", "'")
         .replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")

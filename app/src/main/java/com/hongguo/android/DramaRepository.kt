@@ -14,6 +14,7 @@ import com.hongguo.account.protocol.RelatedWork
 import com.hongguo.account.protocol.UpcomingRankPage
 import com.hongguo.account.protocol.WebsiteCatalogClient
 import com.hongguo.account.protocol.RelatedWorksClient
+import com.hongguo.account.protocol.WebSuggestion
 import com.hongguo.api.core.Safeguards
 import java.util.concurrent.TimeUnit
 import okhttp3.OkHttpClient
@@ -414,6 +415,15 @@ class DramaRepository {
     suspend fun suggestions(query: String): List<String> = runInterruptible(Dispatchers.IO) {
         val app = guard { appCatalog.searchCue(query) }.orEmpty()
         if (app.isNotEmpty()) app else websiteClient.suggestions(query)
+    }
+
+    /**
+     * 富联想词：官网 `/incent_resource/suggestion`（实测 10 条，含封面/热度/分类/集数）。
+     *
+     * 该接口无需签名即可用，直接返回可渲染的富条目；失败时返回空列表由界面隐藏联想区。
+     */
+    suspend fun richSuggestions(query: String): List<WebSuggestion> = runInterruptible(Dispatchers.IO) {
+        guard { websiteClient.richSuggestions(query) }.orEmpty()
     }
 
     suspend fun related(id: String): List<RelatedWork> = runInterruptible(Dispatchers.IO) { relatedClient.related(id) }

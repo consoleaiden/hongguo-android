@@ -158,13 +158,14 @@ private fun Search(state: HongguoUiState, model: HongguoViewModel, entry: FocusR
             entry = entry,
             searching = state.searching,
             onCancel = model::cancelSearch,
-            suggestions = state.suggestions,
+            // TV 端键盘联想只用标题文字（富卡片是手机端样式）。
+            suggestions = state.suggestions.map { it.title },
             onSuggestion = ::pickSuggestion,
         )
         if (state.suggestions.isNotEmpty() && !state.searching) {
             Row(Modifier.horizontalScroll(rememberScrollState()).padding(3.dp), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                 state.suggestions.forEach { value ->
-                    TvButton(value, { pickSuggestion(value) })
+                    TvButton(value.title, { pickSuggestion(value.title) })
                 }
             }
         }

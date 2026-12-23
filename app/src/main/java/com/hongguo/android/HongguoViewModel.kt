@@ -4,6 +4,7 @@ import com.hongguo.account.protocol.RankBoard
 import com.hongguo.account.protocol.RankEntry
 import com.hongguo.account.protocol.RelatedWork
 import com.hongguo.account.protocol.RelatedWorks
+import com.hongguo.account.protocol.WebSuggestion
 import android.app.Application
 import androidx.core.content.edit
 import androidx.lifecycle.AndroidViewModel
@@ -137,7 +138,7 @@ data class HongguoUiState(
     val reviewFirstPage: SeriesReviewPage? = null,
     /** Other seasons and same-IP works of the selected drama; empty when unavailable. */
     val related: List<RelatedWork> = emptyList(),
-    val suggestions: List<String> = emptyList(),
+    val suggestions: List<WebSuggestion> = emptyList(),
     val searchHistory: List<String> = emptyList(),
     val rankBoard: RankBoard = RankBoard.ALL,
     val rankEntries: List<RankEntry> = emptyList(),
@@ -1414,19 +1415,19 @@ class HongguoViewModel internal constructor(application: Application, castTransp
         if (query.isEmpty() || query == state.value.searchedQuery) { mutableState.update { it.copy(suggestions = emptyList()) }; return }
         suggestionJob = viewModelScope.launch {
             delay(250)
-            // Optional help while typing: a failure simply shows no suggestions.
-            val rows = try { repository.suggestions(query) }
+            // 官网联想接口单次 10 条（含封面/热度/分类），失败静默降级为空列表。
+            val rows = try { repository.richSuggestions(query) }
                 catch (error: CancellationException) { throw error }
                 catch (_: Exception) { emptyList() }
             if (state.value.query.trim() != query) return@launch
-            // 服务端联想单次固定 3 条（接口设计，非截断），这里补入匹配输入的历史词，
-            // 让联想列表有更多可选项；历史词排在服务端候选之后。
+            // 服务端条目优先；再补入匹配输入的历史词（纯文字条目）让可选项更多。
             val merged = LinkedHashSet(rows)
+            val known = rows.mapTo(HashSet()) { it.title }
             state.value.searchHistory
-                .filter { it.contains(query, ignoreCase = true) && it != query }
+                .filter { it.contains(query, ignoreCase = true) && it != query && it !in known }
                 .take(5)
-                .forEach(merged::add)
-            mutableState.update { it.copy(suggestions = merged.toList().take(8)) }
+                .forEach { merged.add(WebSuggestion(title = it)) }
+            mutableState.update { it.copy(suggestions = merged.toList().take(10)) }
         }
     }
 

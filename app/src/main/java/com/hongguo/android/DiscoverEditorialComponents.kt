@@ -280,41 +280,21 @@ private fun DiscoverSharedHeader(
                 )
             }
         }
+        // 折叠按钮只保留右侧箭头图标（去掉 Tune 图标与「筛选」文字），保持圆形触达区。
         val expandButton: @Composable () -> Unit = {
-            val total = hiddenApplied
+            val active = hiddenApplied > 0 || expanded
             Surface(
                 onClick = { expanded = !expanded },
                 shape = CircleShape,
-                color = if (total > 0 || expanded) Orange else Cream,
-                modifier = Modifier.heightIn(min = 34.dp).testTag(filterTag),
+                color = if (active) Orange else Cream,
+                modifier = Modifier.size(34.dp).testTag(filterTag),
             ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    Icon(
-                        AppIcons.Tune,
-                        contentDescription = null,
-                        tint = if (total > 0 || expanded) OnOrange else Ink,
-                        modifier = Modifier.size(15.dp),
-                    )
-                    Text(
-                        text = when {
-                            total > 0 -> "筛选 · $total"
-                            expanded -> "收起"
-                            else -> "筛选"
-                        },
-                        color = if (total > 0 || expanded) OnOrange else Ink,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                    )
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Icon(
                         if (expanded) AppIcons.ExpandLess else AppIcons.ExpandMore,
                         contentDescription = if (expanded) "收起筛选维度" else "展开更多筛选维度",
-                        tint = if (total > 0 || expanded) OnOrange else Ink,
-                        modifier = Modifier.size(15.dp),
+                        tint = if (active) OnOrange else Ink,
+                        modifier = Modifier.size(18.dp),
                     )
                 }
             }

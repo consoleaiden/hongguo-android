@@ -438,6 +438,12 @@ private fun PosterCaption(
     )
 }
 
+/**
+ * 统计卡（我的收藏 / 观看历史）。
+ *
+ * 图标不再是前景小图：放大到与卡片等高、锚定右下角并向外溢出 40px，
+ * 作为**装饰层**存在——层序为「卡片背景色 → 装饰图标 → 文字」，超出部分被 Surface 圆角裁切。
+ */
 @Composable
 private fun BentoStatTile(
     label: String,
@@ -456,22 +462,49 @@ private fun BentoStatTile(
         shape = shape,
         color = CardSurface,
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = 13.dp, vertical = 11.dp),
-            verticalArrangement = Arrangement.Center,
-        ) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                Icon(icon, null, Modifier.size(20.dp), tint = iconTint)
-                Icon(AppIcons.ChevronRight, null, Modifier.size(16.dp), tint = Muted)
+        BoxWithConstraints(Modifier.fillMaxSize()) {
+            // 装饰图标锚定右下角，向右下各溢出 40px，被 Surface 圆角裁切。
+            val shift = with(LocalDensity.current) { DecorationShiftPx.toDp() }
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = iconTint,
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .size(maxHeight * DecorationSizeRatio)
+                    .offset(x = shift, y = shift)
+                    .alpha(DecorationAlpha),
+            )
+            Icon(
+                AppIcons.ChevronRight,
+                contentDescription = null,
+                tint = Muted,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = 11.dp, end = 13.dp)
+                    .size(16.dp),
+            )
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 13.dp, vertical = 11.dp),
+                verticalArrangement = Arrangement.Center,
+            ) {
+                Text(label, color = Ink, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text("$count 部", color = Muted, fontSize = 12.sp, maxLines = 1)
             }
-            Spacer(Modifier.height(6.dp))
-            Text(label, color = Ink, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text("$count 部", color = Muted, fontSize = 12.sp, maxLines = 1)
         }
     }
 }
+
+/** 装饰图标相对卡片高度的比例（120%，略大于卡片以形成溢出感）。 */
+private const val DecorationSizeRatio = 1.2f
+
+/** 装饰图标相对右下角的溢出量（px，按需求取 50px）。 */
+private const val DecorationShiftPx = 50f
+
+/** 装饰层透明度。 */
+private const val DecorationAlpha = 0.1f
 
 @Composable
 private fun MyMainMenuCard(

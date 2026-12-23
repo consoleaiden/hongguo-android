@@ -1,5 +1,6 @@
 package com.hongguo.android
 
+import com.hongguo.account.protocol.WebSuggestion
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -304,43 +305,72 @@ private fun highlightQueryText(text: String, query: String, highlightColor: Colo
     }
 }
 
+/**
+ * 搜索联想列表（对齐官方 App 样式）。
+ *
+ * 带封面的条目（官网联想里 `word_type=short_play_name`）显示圆角小海报 + 剧名 + 「第N季 · 分类 · 热度」；
+ * 纯文字条目只显示搜索图标 + 剧名。命中关键词在标题里以强调色高亮。
+ */
 @Composable
 private fun SuggestionRows(
-    suggestions: List<String>,
+    suggestions: List<WebSuggestion>,
     query: String,
     modifier: Modifier,
     onPick: (String) -> Unit,
 ) {
-    Surface(
-        color = CardSurface,
-        shape = RoundedCornerShape(16.dp),
-        border = BorderStroke(1.dp, Line),
+    Column(
         modifier = modifier.testTag("search_suggestions"),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
-        Column(Modifier.fillMaxWidth()) {
-            suggestions.forEachIndexed { index, suggestion ->
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable(role = Role.Button) { onPick(suggestion) }
-                        .heightIn(min = 46.dp)
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+        suggestions.forEachIndexed { index, item ->
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(role = Role.Button) { onPick(item.title) }
+                    .heightIn(min = if (item.hasArtwork) 70.dp else 50.dp)
+                    .padding(horizontal = 4.dp, vertical = 7.dp)
+                    .testTag("search_suggestion_$index"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Box(Modifier.width(46.dp), contentAlignment = Alignment.Center) {
+                    if (item.hasArtwork) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .aspectRatio(DramaPosterRatio)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(Cream),
+                        ) {
+                            Cover(item.cover, item.title, Modifier.fillMaxSize())
+                        }
+                    } else {
+                        Icon(AppIcons.Search, contentDescription = null, tint = Muted, modifier = Modifier.size(18.dp))
+                    }
+                }
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
                 ) {
-                    Icon(AppIcons.Search, contentDescription = null, tint = Muted, modifier = Modifier.size(17.dp))
                     Text(
-                        text = highlightQueryText(suggestion, query, AccentText),
+                        text = highlightQueryText(item.title, query, AccentText),
                         color = Ink,
-                        fontSize = 14.sp,
+                        fontSize = 15.sp,
+                        lineHeight = 20.sp,
+                        fontWeight = FontWeight.Medium,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
                     )
-                    Icon(AppIcons.ChevronRight, contentDescription = null, tint = Muted.copy(alpha = 0.6f), modifier = Modifier.size(16.dp))
-                }
-                if (index < suggestions.lastIndex) {
-                    HorizontalDivider(modifier = Modifier.padding(horizontal = 14.dp), color = Line, thickness = 0.8.dp)
+                    if (item.subtitle.isNotBlank()) {
+                        Text(
+                            text = item.subtitle,
+                            color = Muted,
+                            fontSize = 12.sp,
+                            lineHeight = 16.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
             }
         }
